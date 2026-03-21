@@ -1,0 +1,115 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+#
+# bin/worker — NebulaQueue worker process entry-point
+#
+# Start with:
+#   bundle exec bin/worker
+#
+# Environment variables:
+#   NEBULA_REDIS_URL   Redis connection URL  (default: redis://127.0.0.1:6379/0)
+#   NEBULA_QUEUES      Comma-separated queue names to consume (default: "default")
+#   NEBULA_CONCURRENCY Number of threads     (default: 5)
+#   NEBULA_POOL_SIZE   Redis pool size       (default: same as concurrency)
+
+$LOAD_PATH.unshift File.expand_path('../lib', __dir__)
+
+require 'nebula_queue'
+
+# ---------------------------------------------------------------------------
+# Auto-load nebula_queue.yml from the current working directory (app root).
+# This is Option B — zero flags needed, just drop the file in your app root.
+# ---------------------------------------------------------------------------
+NebulaQueue::YamlLoader.load!(NebulaQueue.configuration)
+
+# Load all worker files so HandlerRegistry is populated in this process.
+# Paths come from NebulaQueue.configure { |c| c.worker_paths = [...] }
+# which the client app sets in their own initializer/boot file.
+# Falls back to a local workers/ directory for standalone / dev use.
+worker_paths = NebulaQueue.configuration.worker_paths
+worker_paths = ['workers'] if worker_paths.empty?
+
+worker_paths.each do |path|
+  abs = File.expand_path(path)
+  Dir["#{abs}/**/*.rb"].sort.each { |f| require f }
+end
+
+# ---------------------------------------------------------------------------
+# CLI / env configuration
+# ---------------------------------------------------------------------------
+queues      = ENV.fetch('NEBULA_QUEUES', 'default').split(',').map(&:strip)
+concurrency = Integer(ENV.fetch('NEBULA_CONCURRENCY', 5))
+
+# Ensure pool is large enough for all worker threads plus a margin.
+NebulaQueue.configure do |config|
+  config.pool_size = concurrency + 2
+end
+
+# ---------------------------------------------------------------------------
+# Boot summary
+# ---------------------------------------------------------------------------
+puts <<~BANNER
+  ╔══════════════════════════════════════════╗
+  ║          NebulaQueue  Worker             ║
+  ╚══════════════════════════════════════════╝
+  Redis      : #{NebulaQueue.configuration.redis_url}
+  Queues     : #{queues.join(', ')}
+  Concurrency: #{concurrency}
+BANNER
+
+# ---------------------------------------------------------------------------
+# Verify Redis connectivity before spawning threads
+# ---------------------------------------------------------------------------
+begin
+  NebulaQueue.redis { |r| r.ping }
+  puts "Redis      : connected ✓\n\n"
+rescue Redis::CannotConnectError => e
+  warn "ERROR: Cannot connect to Redis — #{e.message}"
+  exit 1
+end
+
+# ---------------------------------------------------------------------------
+# Graceful shutdown
+# ---------------------------------------------------------------------------
+$running = true
+trap('INT') do
+  puts "\nShutting down (SIGINT)…"
+  $running = false
+end
+trap('TERM') do
+  puts "\nShutting down (SIGTERM)…"
+  $running = false
+end
+
+# ---------------------------------------------------------------------------
+# Worker loop — placeholder until the full processor is wired in
+# ---------------------------------------------------------------------------
+# Each thread blocks on BRPOP across all declared queues with a 2-second
+# timeout so the $running flag is checked regularly.
+redis_keys = queues.map { |q| NebulaQueue::Dispatcher.queue_key(q) }
+
+threads = concurrency.times.map do
+  Thread.new do
+    while $running
+      NebulaQueue.redis do |conn|
+        result = conn.brpop(*redis_keys, timeout: 2)
+        next unless result
+
+        _key, raw = result
+        payload   = JSON.parse(raw)
+
+        handler_class = NebulaQueue::HandlerRegistry.lookup!(payload['job'])
+        handler_class.new.perform(**payload['args'].transform_keys(&:to_sym))
+      rescue NebulaQueue::Error => e
+        warn "[NebulaQueue] Handler error: #{e.message}"
+      rescue StandardError => e
+        warn "[NebulaQueue] Job failed: #{e.class} — #{e.message}"
+        warn e.backtrace.first(5).join("\n")
+      end
+    end
+  end
+end
+
+threads.each(&:join)
+puts 'NebulaQueue worker stopped.'
