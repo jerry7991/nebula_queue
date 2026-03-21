@@ -1,0 +1,22 @@
+# nebula_queue.yml
+# Drop this file in your app root (same directory as your Gemfile).
+# All keys are optional — anything omitted falls back to the default.
+# ERB is supported, so you can safely read from environment variables.
+
+# Redis connection URL
+redis_url: <%= ENV.fetch("REDIS_URL", "redis://127.0.0.1:6379/0") %>
+
+# Redis connection pool settings
+pool_size: 5
+pool_timeout: 5
+
+# Queue used when a worker doesn't declare one explicitly
+default_queue: default
+
+# How many times a failed job is retried before being dead-lettered
+max_retries: 3
+
+# Directories (relative to app root) that contain your worker files.
+# The worker process will glob these on startup and auto-load every .rb file.
+worker_paths:
+  - app/workers
